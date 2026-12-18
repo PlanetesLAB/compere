@@ -1,0 +1,22 @@
+[package]
+name = "compere"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+hdf5 = ["dep:hdf5-metno"]
+serde = ["dep:serde", "ndarray/serde", "rand_xoshiro/serde"]
+
+[dependencies]
+hdf5-metno = { version = "0.15.3", optional = true }
+ndarray = "0.17.2"
+planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.15.2", features = [
+    "ndarray",
+] }
+rand = "0.10.4"
+rand_xoshiro = "0.8.2"
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+thiserror = "2.0.21"
