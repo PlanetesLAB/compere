@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
 #![allow(clippy::needless_pass_by_value)]
 
 use planetes_ext::types::{RMatView, RMatrix, RVecView, RVector};

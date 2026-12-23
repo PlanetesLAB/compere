@@ -1,17 +1,19 @@
-//! Autocorrelation analysis and convergence diagnostics on synthetic chains.
+//! Autocorrelation analysis and convergence diagnostics.
 //!
-//! Demonstrates `compere::autocorr` on an ensemble of AR(1) processes
-//! $x_{t} = a x_{t-1} + \epsilon_{t}$ with $a = 0.9$, whose exact integrated
-//! autocorrelation time is $\tau = (1 + a) / (1 - a) = 19$.
+//! Part 1 demonstrates `compere::autocorr` on a synthetic AR(1) ensemble
+//! $x_{t} = a x_{t-1} + \epsilon_{t}$ ($a = 0.9$, exact $\tau = 19$).
+//! Part 2 runs `EnsembleSampler` on a correlated 3-D Gaussian and checks
+//! convergence via `EnsembleSampler::get_autocorr_time`.
 
 use ndarray::s;
-use planetes_ext::types::RTensor;
+use planetes_ext::types::{RMatrix, RTensor};
 use rand::RngExt;
 use rand::SeedableRng;
+use rand_distr::StandardNormal;
 
 use compere::Error;
 use compere::autocorr::{function_1d, integrated_time};
-use compere::{AutocorrOptions, SamplerRng};
+use compere::{AutocorrOptions, ChainQuery, EnsembleSampler, SampleOptions, SamplerRng};
 
 fn generate_ar1_ensemble(
     seed: u64,
@@ -41,12 +43,11 @@ fn main() {
     let ndim = 2;
 
     println!(
-        "Generating AR(1) ensemble (a = {a:.1}, exact tau = {true_tau:.1}): \
+        "Part 1 — AR(1) ensemble (a = {a:.1}, exact tau = {true_tau:.1}): \
          ({nsteps}, {nwalkers}, {ndim})"
     );
     let chain = generate_ar1_ensemble(42, nsteps, nwalkers, ndim, a);
 
-    // 1. Inspect the normalized autocorrelation function for a single walker.
     let single = chain.slice(s![.., 0, 0]);
     let acf = function_1d(single).expect("non-empty series");
     println!("\nSingle-walker autocorrelation function rho(k) vs exact a^k:");
@@ -58,7 +59,6 @@ fn main() {
         );
     }
 
-    // 2. Track integrated autocorrelation time convergence as chain length grows.
     println!("\nIntegrated autocorrelation time vs chain length (tol = 50):");
     let opts = AutocorrOptions::default();
     for &n in &[100usize, 500, 2_000, 10_000, 50_000] {
@@ -77,4 +77,24 @@ fn main() {
             Err(err) => panic!("unexpected error: {err}"),
         }
     }
+
+    println!("\nPart 2 — EnsembleSampler on a 3-D Gaussian (32 walkers, 3000 steps):");
+    let mut rng = SamplerRng::seed_from_u64(7);
+    let p0 = RMatrix::from_shape_fn((32, 3), |_| rng.sample(StandardNormal));
+    let mut sampler = EnsembleSampler::new(32, 3, |x: &[f64]| {
+        -0.5 * (x[0] * x[0] + (x[1] - 0.5 * x[0]).powi(2) + x[2] * x[2])
+    })
+    .expect("create sampler")
+    .with_seed(7);
+
+    sampler
+        .run_mcmc(p0, 3_000, SampleOptions::default())
+        .expect("run sampler");
+    let tau = sampler
+        .get_autocorr_time(ChainQuery::default().with_discard(200), opts)
+        .expect("converged 3-D Gaussian chain");
+    println!(
+        "  Converged tau = [{:.1}, {:.1}, {:.1}]",
+        tau[0], tau[1], tau[2]
+    );
 }

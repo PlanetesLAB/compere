@@ -2,6 +2,7 @@
 
 pub mod autocorr;
 pub mod backends;
+pub mod ensemble;
 pub mod error;
 pub(crate) mod linalg;
 pub mod model;
@@ -12,6 +13,9 @@ pub mod state;
 pub use crate::autocorr::AutocorrOptions;
 pub use crate::backends::Backend;
 pub use crate::backends::{ChainQuery, MemoryBackend};
+pub use crate::ensemble::ProgressCallback;
+pub use crate::ensemble::walkers_independent;
+pub use crate::ensemble::{EnsembleSampler, SampleIter, SampleOptions};
 pub use crate::error::AutocorrError;
 pub use crate::error::Error;
 pub use crate::error::Result;
