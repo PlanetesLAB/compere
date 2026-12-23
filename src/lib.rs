@@ -5,6 +5,7 @@ pub mod backends;
 pub mod error;
 pub(crate) mod linalg;
 pub mod model;
+pub mod moves;
 pub mod rng;
 pub mod state;
 
@@ -18,6 +19,12 @@ pub use crate::error::Result;
 pub use crate::model::RayonPool;
 pub use crate::model::{Executor, LogProb, LogProbOutput, VectorizedOutput};
 pub use crate::model::{Serial, Vectorized};
+pub use crate::moves::{BandwidthMethod, GaussianCov, GaussianMode};
+pub use crate::moves::{
+    DEMove, DESnookerMove, GaussianKde, GaussianMove, KDEMove, MHMove, MoveSchedule,
+    MoveScheduleBuilder, RedBlueConfig, StretchMove, WalkMove,
+};
+pub use crate::moves::{Move, MoveContext, RedBlueMove};
 pub use crate::rng::RngState;
 pub use crate::rng::SamplerRng;
 pub use crate::state::State;
