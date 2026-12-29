@@ -1100,3 +1100,481 @@ fn slice_scalar_grid(
     Ok(RTensor::from_shape_vec((count, ntemps, nwalkers), out)
         .expect("scalar grid buffer matches 3D shape"))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use planetes_ext::types::{RMatrix, RTensor, RVector};
+    use rand::RngExt;
+    use rand::SeedableRng;
+    use rand_distr::StandardNormal;
+
+    use super::TemperedSampler;
+    use crate::autocorr::AutocorrOptions;
+    use crate::backends::ChainQuery;
+    use crate::ensemble::SampleOptions;
+    use crate::error::Error;
+    use crate::linalg::sample_cov;
+    #[cfg(feature = "rayon")]
+    use crate::model::RayonPool;
+    use crate::rng::SamplerRng;
+    use crate::tempering::ladder::make_ladder;
+
+    fn log_unit_ball_volume(ndim: usize) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        if ndim.is_multiple_of(2) {
+            let log_fact: f64 = (1..=(ndim / 2)).map(|i| (i as f64).ln()).sum();
+            0.5 * (ndim as f64) * PI.ln() - log_fact
+        } else {
+            let log_double_fact: f64 = (1..=ndim).step_by(2).map(|i| (i as f64).ln()).sum();
+            0.5 * ((ndim + 1) as f64) * 2.0_f64.ln() + 0.5 * ((ndim - 1) as f64) * PI.ln()
+                - log_double_fact
+        }
+    }
+
+    fn uniform_ball_coords(
+        seed: u64,
+        ntemps: usize,
+        nwalkers: usize,
+        ndim: usize,
+        radius: f64,
+    ) -> RTensor {
+        let mut rng = SamplerRng::seed_from_u64(seed);
+        let mut out = RTensor::zeros((ntemps, nwalkers, ndim));
+        #[allow(clippy::cast_precision_loss)]
+        let inv_d = 1.0 / (ndim as f64);
+        for t in 0..ntemps {
+            for w in 0..nwalkers {
+                let mut v = vec![0.0_f64; ndim];
+                let mut norm2 = 0.0;
+                for val in &mut v {
+                    let g: f64 = rng.sample(StandardNormal);
+                    *val = g;
+                    norm2 += g * g;
+                }
+                let r = radius * rng.random::<f64>().powf(inv_d) / norm2.sqrt();
+                for d in 0..ndim {
+                    out[(t, w, d)] = v[d] * r;
+                }
+            }
+        }
+        out
+    }
+
+    fn isotropic_log_like(x: &[f64]) -> f64 {
+        -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+    }
+
+    fn flat_prior(_x: &[f64]) -> f64 {
+        0.0
+    }
+
+    #[test]
+    fn constructor_and_option_validation() {
+        let betas = make_ladder(3, Some(4), Some(50.0)).expect("ladder");
+
+        assert!(matches!(
+            TemperedSampler::new(8, 0, isotropic_log_like, flat_prior, betas.view()),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            TemperedSampler::new(7, 3, isotropic_log_like, flat_prior, betas.view()),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            TemperedSampler::new(4, 3, isotropic_log_like, flat_prior, betas.view()),
+            Err(Error::TooFewWalkers {
+                nwalkers: 4,
+                min_required: 6
+            })
+        ));
+
+        let sampler = TemperedSampler::new(8, 3, isotropic_log_like, flat_prior, betas.view())
+            .expect("sampler");
+        assert!(matches!(
+            sampler.with_scale_factor(1.0),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let sampler = TemperedSampler::new(8, 3, isotropic_log_like, flat_prior, betas.view())
+            .expect("sampler");
+        assert!(matches!(
+            sampler.with_adaptation_params(0.0, 100.0),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let mut sampler = TemperedSampler::new(8, 3, isotropic_log_like, flat_prior, betas.view())
+            .expect("sampler");
+        let q = ChainQuery::default();
+        assert!(matches!(sampler.get_chain(q), Err(Error::EmptyBackend)));
+        assert!(matches!(
+            sampler.get_cold_chain(q),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(sampler.get_log_prob(q), Err(Error::EmptyBackend)));
+        assert!(matches!(sampler.get_betas(q), Err(Error::EmptyBackend)));
+        assert!(matches!(
+            sampler.get_last_sample(),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            sampler.jump_acceptance_fraction(),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            sampler.swap_acceptance_fraction(),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            sampler.resume_mcmc(2, SampleOptions::default()),
+            Err(Error::EmptyBackend)
+        ));
+
+        let wrong_shape = RTensor::zeros((3, 8, 3));
+        assert!(matches!(
+            sampler.sample(wrong_shape, SampleOptions::default()),
+            Err(Error::ShapeMismatch { .. })
+        ));
+
+        let p0 = uniform_ball_coords(1, 4, 8, 3, 2.0);
+        assert!(matches!(
+            sampler.sample(
+                p0.clone(),
+                SampleOptions::default()
+                    .with_iterations(None)
+                    .with_store(true)
+            ),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            sampler.sample(p0, SampleOptions::default().with_thin_by(0)),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_outside_prior_and_likelihood_support_and_nan_inf() {
+        let betas = make_ladder(3, Some(4), Some(50.0)).expect("ladder");
+        let base_p0 = uniform_ball_coords(2, 4, 8, 3, 2.0);
+
+        // Outside prior support
+        let prior_cutoff = |x: &[f64]| {
+            if x.iter().map(|v| v * v).sum::<f64>() > 9.0 {
+                f64::NEG_INFINITY
+            } else {
+                0.0
+            }
+        };
+        let mut s_prior =
+            TemperedSampler::new(8, 3, isotropic_log_like, prior_cutoff, betas.view())
+                .expect("sampler");
+        let mut bad_prior = base_p0.clone();
+        bad_prior[(0, 0, 0)] = 100.0;
+        assert!(matches!(
+            s_prior.run_mcmc(bad_prior, 2, SampleOptions::default()),
+            Err(Error::NonFiniteState(_))
+        ));
+
+        // Outside likelihood support
+        let pos_like = |x: &[f64]| {
+            if x.iter().any(|&v| v < 0.0) {
+                f64::NEG_INFINITY
+            } else {
+                isotropic_log_like(x)
+            }
+        };
+        let mut s_like =
+            TemperedSampler::new(8, 3, pos_like, flat_prior, betas.view()).expect("sampler");
+        let mut bad_like = base_p0.mapv(f64::abs);
+        bad_like[(0, 0, 0)] = -1.0;
+        assert!(matches!(
+            s_like.run_mcmc(bad_like, 2, SampleOptions::default()),
+            Err(Error::NonFiniteState(_))
+        ));
+
+        // NaN from likelihood
+        let nan_like = |x: &[f64]| {
+            if x.iter().all(|&v| v == 0.0) {
+                f64::NAN
+            } else {
+                isotropic_log_like(x)
+            }
+        };
+        let mut s_nan =
+            TemperedSampler::new(8, 3, nan_like, flat_prior, betas.view()).expect("sampler");
+        let mut bad_nan = base_p0.clone();
+        for d in 0..3 {
+            bad_nan[(3, 0, d)] = 0.0;
+        }
+        assert!(matches!(
+            s_nan.run_mcmc(bad_nan, 2, SampleOptions::default()),
+            Err(Error::NonFiniteState(_))
+        ));
+
+        // NaN / +inf / -inf in initial coordinates
+        let mut s_coords = TemperedSampler::new(8, 3, isotropic_log_like, flat_prior, betas.view())
+            .expect("sampler");
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut p = base_p0.clone();
+            p[(3, 0, 0)] = bad_val;
+            assert!(matches!(
+                s_coords.run_mcmc(p, 2, SampleOptions::default()),
+                Err(Error::NonFiniteState(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn handles_neg_inf_likelihood_with_infinite_temperature_chain() {
+        let betas = make_ladder(3, Some(4), Some(f64::INFINITY)).expect("inf ladder");
+        assert_eq!(betas[3].to_bits(), 0.0_f64.to_bits());
+
+        let pos_like = |x: &[f64]| {
+            if x.iter().any(|&v| v < 0.0) {
+                f64::NEG_INFINITY
+            } else {
+                isotropic_log_like(x)
+            }
+        };
+        let cutoff_prior = |x: &[f64]| {
+            if x.iter().map(|v| v * v).sum::<f64>() > 100.0 {
+                f64::NEG_INFINITY
+            } else {
+                0.0
+            }
+        };
+
+        let p0 = uniform_ball_coords(5, 4, 12, 3, 5.0).mapv(|v| v.abs() + 0.05);
+        let mut sampler = TemperedSampler::new(12, 3, pos_like, cutoff_prior, betas.view())
+            .expect("sampler")
+            .with_seed(11);
+
+        let last = sampler
+            .run_mcmc(p0, 60, SampleOptions::default())
+            .expect("run with beta=0 and -inf likelihood");
+        assert!(last.log_prob.iter().all(|v| v.is_finite()));
+        assert!(last.coords.iter().all(|&v| v.is_finite() && v >= 0.0));
+        let swap_acc = sampler.swap_acceptance_fraction().expect("swaps");
+        assert!(swap_acc.iter().all(|&r| (0.0..=1.0).contains(&r)));
+        for pair in last.betas.as_slice().unwrap().windows(2) {
+            assert!(pair[0] > pair[1]);
+        }
+    }
+
+    #[test]
+    fn resume_and_streaming_match_single_run_bit_for_bit() {
+        let betas = make_ladder(3, Some(4), Some(80.0)).expect("ladder");
+        let p0 = uniform_ball_coords(7, 4, 12, 3, 3.0);
+        let q = ChainQuery::default();
+
+        // Single run
+        let mut single = TemperedSampler::new(12, 3, isotropic_log_like, flat_prior, betas.view())
+            .expect("single")
+            .with_adaptive(true)
+            .with_seed(42);
+        single
+            .run_mcmc(p0.clone(), 20, SampleOptions::default().with_thin_by(2))
+            .expect("single run");
+
+        // Split run + resume
+        let mut split = TemperedSampler::new(12, 3, isotropic_log_like, flat_prior, betas.view())
+            .expect("split")
+            .with_adaptive(true)
+            .with_seed(42);
+        split
+            .run_mcmc(p0.clone(), 10, SampleOptions::default().with_thin_by(2))
+            .expect("split part 1");
+        split
+            .resume_mcmc(10, SampleOptions::default().with_thin_by(2))
+            .expect("split part 2");
+
+        // Streaming sample iterator with live monitoring via `.sampler()`
+        let mut stream = TemperedSampler::new(12, 3, isotropic_log_like, flat_prior, betas.view())
+            .expect("stream")
+            .with_adaptive(true)
+            .with_seed(42);
+        let mut iter = stream
+            .sample(
+                p0,
+                SampleOptions::default()
+                    .with_iterations(Some(20))
+                    .with_thin_by(2),
+            )
+            .expect("sample iter");
+        let mut seen = 0;
+        while let Some(step) = iter.next() {
+            let _state = step.expect("step");
+            seen += 1;
+            assert_eq!(iter.sampler().iteration(), seen);
+        }
+        drop(iter);
+
+        assert_eq!(single.get_chain(q).unwrap(), split.get_chain(q).unwrap());
+        assert_eq!(single.get_chain(q).unwrap(), stream.get_chain(q).unwrap());
+        assert_eq!(
+            single.get_cold_chain(q).unwrap(),
+            split.get_cold_chain(q).unwrap()
+        );
+        assert_eq!(
+            single.get_cold_chain_flat(q).unwrap(),
+            split.get_cold_chain_flat(q).unwrap()
+        );
+        assert_eq!(
+            single.get_log_prob(q).unwrap(),
+            split.get_log_prob(q).unwrap()
+        );
+        assert_eq!(
+            single.get_log_likelihood(q).unwrap(),
+            split.get_log_likelihood(q).unwrap()
+        );
+        assert_eq!(single.get_betas(q).unwrap(), split.get_betas(q).unwrap());
+        assert_eq!(
+            single.jump_acceptance_fraction().unwrap(),
+            split.jump_acceptance_fraction().unwrap()
+        );
+        assert_eq!(
+            single.swap_acceptance_fraction().unwrap(),
+            split.swap_acceptance_fraction().unwrap()
+        );
+        assert_eq!(single.random_state(), split.random_state());
+        assert_eq!(single.random_state(), stream.random_state());
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn serial_and_rayon_are_bit_for_bit_identical() {
+        let betas = make_ladder(3, Some(4), Some(80.0)).expect("ladder");
+        let p0 = uniform_ball_coords(19, 4, 12, 3, 3.0);
+        let q = ChainQuery::default();
+
+        let mut serial = TemperedSampler::new(12, 3, isotropic_log_like, flat_prior, betas.view())
+            .expect("serial")
+            .with_adaptive(true)
+            .with_seed(123);
+        serial
+            .run_mcmc(p0.clone(), 25, SampleOptions::default())
+            .expect("serial run");
+
+        let mut parallel =
+            TemperedSampler::new(12, 3, isotropic_log_like, flat_prior, betas.view())
+                .expect("parallel")
+                .with_adaptive(true)
+                .with_executor(RayonPool::global())
+                .with_seed(123);
+        parallel
+            .run_mcmc(p0, 25, SampleOptions::default())
+            .expect("parallel run");
+
+        assert_eq!(serial.get_chain(q).unwrap(), parallel.get_chain(q).unwrap());
+        assert_eq!(
+            serial.get_log_prob(q).unwrap(),
+            parallel.get_log_prob(q).unwrap()
+        );
+        assert_eq!(
+            serial.get_log_likelihood(q).unwrap(),
+            parallel.get_log_likelihood(q).unwrap()
+        );
+        assert_eq!(serial.get_betas(q).unwrap(), parallel.get_betas(q).unwrap());
+        assert_eq!(
+            serial.jump_acceptance_fraction().unwrap(),
+            parallel.jump_acceptance_fraction().unwrap()
+        );
+        assert_eq!(
+            serial.swap_acceptance_fraction().unwrap(),
+            parallel.swap_acceptance_fraction().unwrap()
+        );
+        assert_eq!(serial.random_state(), parallel.random_state());
+    }
+
+    #[test]
+    fn recovers_truncated_gaussian_posterior_and_thermodynamic_log_evidence() {
+        let ndim = 3;
+        let ntemps = 8;
+        let nwalkers = 24;
+        let cutoff = 8.0_f64;
+
+        let cov =
+            RMatrix::from_shape_vec((3, 3), vec![1.0, 0.3, -0.2, 0.3, 1.5, 0.1, -0.2, 0.1, 0.8])
+                .unwrap();
+        let det = 1.046_f64;
+        let icov = RMatrix::from_shape_vec(
+            (3, 3),
+            vec![1.19, -0.26, 0.33, -0.26, 0.76, -0.16, 0.33, -0.16, 1.41],
+        )
+        .unwrap()
+            / det;
+
+        let quad_form = |x: &[f64]| -> f64 {
+            let mut sum = 0.0;
+            for i in 0..ndim {
+                for j in 0..ndim {
+                    sum += x[i] * icov[(i, j)] * x[j];
+                }
+            }
+            sum
+        };
+
+        let log_like = |x: &[f64]| -0.5 * quad_form(x);
+        let log_prior = |x: &[f64]| {
+            if quad_form(x) > cutoff * cutoff {
+                f64::NEG_INFINITY
+            } else {
+                0.0
+            }
+        };
+
+        let betas = make_ladder(ndim, Some(ntemps), Some(200.0)).expect("ladder");
+        let p0 = uniform_ball_coords(31, ntemps, nwalkers, ndim, 0.5);
+        let mut sampler = TemperedSampler::new(nwalkers, ndim, log_like, log_prior, betas.view())
+            .expect("sampler")
+            .with_adaptive(true)
+            .with_seed(31415);
+        sampler
+            .run_mcmc(p0, 350, SampleOptions::default())
+            .expect("run tempered gaussian");
+
+        let jump_mean = sampler.jump_acceptance_fraction().unwrap().mean().unwrap();
+        let swap_mean = sampler.swap_acceptance_fraction().unwrap().mean().unwrap();
+        assert!(jump_mean > 0.15, "jump acceptance too low: {jump_mean}");
+        assert!(swap_mean > 0.10, "swap acceptance too low: {swap_mean}");
+
+        let flat = sampler
+            .get_cold_chain_flat(ChainQuery::default().with_discard(100))
+            .expect("flat cold chain");
+        let emp_mean = flat.mean_axis(ndarray::Axis(0)).unwrap();
+        let emp_cov = sample_cov(flat.view());
+        for d in 0..ndim {
+            assert!(emp_mean[d].abs() < 0.15, "dim {d} mean: {}", emp_mean[d]);
+            for d2 in 0..ndim {
+                let err = (emp_cov[(d, d2)] - cov[(d, d2)]).abs();
+                assert!(err < 0.25, "cov[{d},{d2}] err {err}");
+            }
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let exact_log_z = 0.5 * (ndim as f64) * (2.0 * PI).ln()
+            - (ndim as f64) * cutoff.ln()
+            - log_unit_ball_volume(ndim);
+        let (log_z, dlog_z) = sampler.log_evidence_estimate(100).expect("log evidence");
+        let tol = (3.0 * dlog_z).max(0.35);
+        assert!(
+            (log_z - exact_log_z).abs() < tol,
+            "logZ={log_z:.3} +/- {dlog_z:.3} vs exact {exact_log_z:.3}"
+        );
+
+        let q50 = ChainQuery::default().with_discard(50);
+        let opts0 = AutocorrOptions::default().with_tol(0.0);
+        let all_tau = sampler.get_autocorr_time(q50, opts0).expect("all tau");
+        assert_eq!(all_tau.dim(), (ntemps, ndim));
+        assert!(all_tau.iter().all(|&t| t > 0.0 && t.is_finite()));
+
+        let cold_tau: RVector = sampler
+            .get_cold_autocorr_time(q50, opts0)
+            .expect("cold tau");
+        assert_eq!(cold_tau.len(), ndim);
+        for d in 0..ndim {
+            assert!((cold_tau[d] - all_tau[(0, d)]).abs() < 1e-14);
+        }
+    }
+}
