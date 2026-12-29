@@ -614,6 +614,21 @@ where
     total_proposals: Option<usize>,
 }
 
+impl<P, K, E> SampleIter<'_, P, K, E>
+where
+    P: LogProb,
+    K: Backend<P::Blob>,
+    E: Executor<P>,
+{
+    /// Shared reference to the underlying [`EnsembleSampler`], allowing
+    /// convergence checks (such as [`EnsembleSampler::iteration`] or
+    /// [`EnsembleSampler::get_autocorr_time`]) while streaming steps.
+    #[must_use]
+    pub const fn sampler(&self) -> &EnsembleSampler<P, K, E> {
+        self.sampler
+    }
+}
+
 impl<P, K, E> Iterator for SampleIter<'_, P, K, E>
 where
     P: LogProb,
@@ -1254,5 +1269,36 @@ mod tests {
             serial.acceptance_fraction().unwrap(),
             parallel.acceptance_fraction().unwrap()
         );
+    }
+
+    #[test]
+    fn test_sample_iter_exposes_sampler_for_monitoring() {
+        let coords = randn_matrix(9, 12, 2);
+        let mut sampler = EnsembleSampler::new(12, 2, normal_log_prob)
+            .unwrap()
+            .with_seed(9);
+
+        let mut stopped_at = 0;
+        let mut iter = sampler
+            .sample(coords, SampleOptions::default().with_iterations(Some(50)))
+            .unwrap();
+        while let Some(step) = iter.next() {
+            let _state = step.unwrap();
+            let current = iter.sampler().iteration();
+            if current == 10 {
+                stopped_at = current;
+                assert_eq!(
+                    iter.sampler()
+                        .get_chain(ChainQuery::default())
+                        .unwrap()
+                        .dim(),
+                    (10, 12, 2)
+                );
+                break;
+            }
+        }
+        drop(iter);
+        assert_eq!(stopped_at, 10);
+        assert_eq!(sampler.iteration(), 10);
     }
 }
