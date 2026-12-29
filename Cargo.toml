@@ -12,7 +12,7 @@ hdf5 = ["dep:hdf5-metno"]
 serde = ["dep:serde", "ndarray/serde", "rand_xoshiro/serde"]
 
 [dependencies]
-hdf5-metno = { version = "0.15.3", optional = true }
+hdf5-metno = { version = "0.15.5", optional = true }
 ndarray = "0.17.2"
 planetes-ext = { git = "https://github.com/PlanetesLAB/planetes-ext.git", tag = "v1.15.2", features = [
     "ndarray",
