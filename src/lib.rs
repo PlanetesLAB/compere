@@ -37,4 +37,4 @@ pub use crate::moves::{Move, MoveContext, RedBlueMove};
 pub use crate::rng::RngState;
 pub use crate::rng::SamplerRng;
 pub use crate::state::State;
-pub use crate::tempering::make_ladder;
+pub use crate::tempering::{make_ladder, thermodynamic_integration_log_evidence};
