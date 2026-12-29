@@ -1,5 +1,8 @@
 //! Chain storage backends and query helpers.
 
+#[cfg(feature = "hdf5")]
+pub mod hdf;
+
 use planetes_ext::types::{Matrix, RMatrix, RTensor, RVector, Vector};
 #[cfg(feature = "serde")]
 use serde::Deserialize;
