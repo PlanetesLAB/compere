@@ -886,3 +886,495 @@ impl<B: HdfBlob> Backend<B> for TempHDFBackend<B> {
         self.inner.get_last_sample()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use planetes_ext::types::{RMatrix, RVector};
+    use rand::RngExt;
+    use rand::SeedableRng;
+    use rand_distr::StandardNormal;
+
+    use super::H5Type;
+    use super::HdfBlob;
+    use super::{File, H5Blob, HDFBackend, TempHDFBackend};
+    use crate::backends::Backend;
+    use crate::backends::ChainQuery;
+    use crate::ensemble::{EnsembleSampler, SampleOptions};
+    use crate::error::Error;
+    use crate::rng::{RngState, SamplerRng};
+    use crate::state::State;
+
+    #[derive(H5Type, Debug, Clone, Copy, PartialEq)]
+    #[repr(C)]
+    struct SampleBlob {
+        log_prior: f64,
+        count: i64,
+    }
+
+    fn make_coords(nwalkers: usize, ndim: usize, seed: u64) -> RMatrix {
+        let mut rng = SamplerRng::seed_from_u64(seed);
+        RMatrix::from_shape_fn((nwalkers, ndim), |_| rng.sample::<f64, _>(StandardNormal))
+    }
+
+    fn normal_log_prob(x: &[f64]) -> f64 {
+        -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+    }
+
+    fn normal_log_prob_f64_blob(x: &[f64]) -> (f64, f64) {
+        let lp = normal_log_prob(x);
+        (lp, x[0])
+    }
+
+    fn normal_log_prob_array_blob(x: &[f64]) -> (f64, [f64; 2]) {
+        let lp = normal_log_prob(x);
+        (lp, [x[0], x[1]])
+    }
+
+    fn normal_log_prob_struct_blob(x: &[f64]) -> (f64, H5Blob<SampleBlob>) {
+        let lp = normal_log_prob(x);
+        (
+            lp,
+            H5Blob(SampleBlob {
+                log_prior: 0.1 * x[0],
+                count: 5,
+            }),
+        )
+    }
+
+    #[test]
+    fn temp_backend_creates_and_removes_file_on_drop() {
+        let path;
+        {
+            let mut backend = TempHDFBackend::<()>::new();
+            path = backend.filename().to_path_buf();
+            assert!(!backend.initialized());
+            assert!(!path.exists());
+
+            backend.reset(8, 2).expect("reset temp backend");
+            assert!(backend.initialized());
+            assert!(path.exists());
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn uninitialized_and_empty_hdf_backend_errors() {
+        let mut backend = TempHDFBackend::<f64>::new();
+        assert!(!backend.initialized());
+        assert_eq!(backend.shape(), None);
+        assert_eq!(backend.iteration(), 0);
+        assert!(!backend.has_blobs());
+        assert_eq!(backend.random_state(), None);
+
+        assert!(matches!(backend.accepted(), Err(Error::EmptyBackend)));
+        assert!(matches!(
+            backend.get_chain(ChainQuery::default()),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            backend.get_chain_flat(ChainQuery::default()),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            backend.get_log_prob(ChainQuery::default()),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            backend.get_log_prob_flat(ChainQuery::default()),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            backend.get_blobs(ChainQuery::default()),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            backend.get_blobs_flat(ChainQuery::default()),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            backend.get_last_sample(),
+            Err(Error::EmptyBackend)
+        ));
+
+        backend.reset(8, 2).expect("reset");
+        assert!(backend.initialized());
+        assert_eq!(backend.shape(), Some((8, 2)));
+        assert_eq!(backend.iteration(), 0);
+        assert_eq!(backend.accepted().expect("accepted").sum(), 0);
+        assert!(matches!(
+            backend.get_chain(ChainQuery::default()),
+            Err(Error::EmptyBackend)
+        ));
+        assert!(matches!(
+            backend.get_last_sample(),
+            Err(Error::EmptyBackend)
+        ));
+    }
+
+    #[test]
+    fn inconsistent_blob_usage_is_rejected() {
+        let coords = make_coords(12, 3, 101);
+
+        // Start with blobs, then attempt to grow without blobs.
+        let mut s_a = EnsembleSampler::new(12, 3, normal_log_prob_f64_blob)
+            .expect("sampler")
+            .with_backend(TempHDFBackend::new())
+            .expect("hdf backend")
+            .with_seed(1);
+        s_a.run_mcmc(coords.clone(), 5, SampleOptions::default())
+            .expect("run with blobs");
+        let path_a = s_a.backend().filename().to_path_buf();
+        let mut reopened_a = HDFBackend::<f64>::new(&path_a);
+        assert!(matches!(
+            reopened_a.grow(5, false),
+            Err(Error::InconsistentBlobs)
+        ));
+        drop(s_a);
+
+        // Start without blobs, then attempt to grow with blobs.
+        let mut backend_b = TempHDFBackend::<f64>::new();
+        backend_b.reset(12, 3).expect("reset");
+        backend_b.grow(1, false).expect("grow without blobs");
+        let state = State::new(coords)
+            .with_log_prob(RVector::zeros(12))
+            .with_random_state(RngState::from_rng(&SamplerRng::seed_from_u64(2)));
+        backend_b
+            .save_step(&state, &[true; 12])
+            .expect("save step without blobs");
+        assert!(matches!(
+            backend_b.grow(2, true),
+            Err(Error::InconsistentBlobs)
+        ));
+
+        // Unit blob type `()` rejects `has_blobs = true`.
+        let mut unit_backend = TempHDFBackend::<()>::new();
+        unit_backend.reset(12, 3).expect("reset");
+        assert!(matches!(
+            unit_backend.grow(2, true),
+            Err(Error::InconsistentBlobs)
+        ));
+    }
+
+    #[test]
+    fn hdf_matches_memory_backend_without_blobs() {
+        let coords = make_coords(16, 3, 42);
+
+        let mut mem_sampler = EnsembleSampler::new(16, 3, normal_log_prob)
+            .expect("mem sampler")
+            .with_seed(1234);
+        mem_sampler
+            .run_mcmc(coords.clone(), 20, SampleOptions::default())
+            .expect("mem run");
+
+        let mut hdf_sampler = EnsembleSampler::new(16, 3, normal_log_prob)
+            .expect("hdf sampler")
+            .with_backend(TempHDFBackend::new())
+            .expect("hdf backend")
+            .with_seed(1234);
+        hdf_sampler
+            .run_mcmc(coords, 20, SampleOptions::default())
+            .expect("hdf run");
+
+        for query in [
+            ChainQuery::default(),
+            ChainQuery::default().with_discard(5).with_thin(3),
+            ChainQuery::default().with_discard(25),
+        ] {
+            assert_eq!(
+                mem_sampler.get_chain(query).expect("mem chain"),
+                hdf_sampler.get_chain(query).expect("hdf chain")
+            );
+            assert_eq!(
+                mem_sampler.get_chain_flat(query).expect("mem chain flat"),
+                hdf_sampler.get_chain_flat(query).expect("hdf chain flat")
+            );
+            assert_eq!(
+                mem_sampler.get_log_prob(query).expect("mem lp"),
+                hdf_sampler.get_log_prob(query).expect("hdf lp")
+            );
+            assert_eq!(
+                mem_sampler.get_log_prob_flat(query).expect("mem lp flat"),
+                hdf_sampler.get_log_prob_flat(query).expect("hdf lp flat")
+            );
+            assert!(mem_sampler.get_blobs(query).expect("mem blobs").is_none());
+            assert!(hdf_sampler.get_blobs(query).expect("hdf blobs").is_none());
+            assert!(
+                mem_sampler
+                    .get_blobs_flat(query)
+                    .expect("mem blobs flat")
+                    .is_none()
+            );
+            assert!(
+                hdf_sampler
+                    .get_blobs_flat(query)
+                    .expect("hdf blobs flat")
+                    .is_none()
+            );
+        }
+
+        assert_eq!(
+            mem_sampler.get_last_sample().expect("mem last"),
+            hdf_sampler.get_last_sample().expect("hdf last")
+        );
+        assert_eq!(
+            mem_sampler.acceptance_fraction().expect("mem acc"),
+            hdf_sampler.acceptance_fraction().expect("hdf acc")
+        );
+        assert_eq!(mem_sampler.random_state(), hdf_sampler.random_state());
+    }
+
+    fn assert_blob_parity<F, B>(log_prob: F)
+    where
+        F: Fn(&[f64]) -> (f64, B) + Copy,
+        B: HdfBlob + PartialEq + std::fmt::Debug,
+    {
+        let coords = make_coords(16, 3, 77);
+
+        let mut mem_sampler = EnsembleSampler::new(16, 3, log_prob)
+            .expect("mem sampler")
+            .with_seed(999);
+        mem_sampler
+            .run_mcmc(coords.clone(), 15, SampleOptions::default())
+            .expect("mem run");
+
+        let mut hdf_sampler = EnsembleSampler::new(16, 3, log_prob)
+            .expect("hdf sampler")
+            .with_backend(TempHDFBackend::new())
+            .expect("hdf backend")
+            .with_seed(999);
+        hdf_sampler
+            .run_mcmc(coords, 15, SampleOptions::default())
+            .expect("hdf run");
+
+        for query in [
+            ChainQuery::default(),
+            ChainQuery::default().with_discard(4).with_thin(2),
+            ChainQuery::default().with_discard(20),
+        ] {
+            assert_eq!(
+                mem_sampler.get_chain(query).expect("mem chain"),
+                hdf_sampler.get_chain(query).expect("hdf chain")
+            );
+            assert_eq!(
+                mem_sampler.get_log_prob(query).expect("mem lp"),
+                hdf_sampler.get_log_prob(query).expect("hdf lp")
+            );
+            assert_eq!(
+                mem_sampler.get_blobs(query).expect("mem blobs"),
+                hdf_sampler.get_blobs(query).expect("hdf blobs")
+            );
+            assert_eq!(
+                mem_sampler.get_blobs_flat(query).expect("mem blobs flat"),
+                hdf_sampler.get_blobs_flat(query).expect("hdf blobs flat")
+            );
+        }
+
+        assert_eq!(
+            mem_sampler.get_last_sample().expect("mem last"),
+            hdf_sampler.get_last_sample().expect("hdf last")
+        );
+        assert_eq!(
+            mem_sampler.acceptance_fraction().expect("mem acc"),
+            hdf_sampler.acceptance_fraction().expect("hdf acc")
+        );
+    }
+
+    #[test]
+    fn hdf_matches_memory_backend_with_primitive_array_and_compound_blobs() {
+        assert_blob_parity(normal_log_prob_f64_blob);
+        assert_blob_parity(normal_log_prob_array_blob);
+        assert_blob_parity(normal_log_prob_struct_blob);
+    }
+
+    #[test]
+    fn reload_read_only_preserves_state_and_forbids_mutations() {
+        let coords = make_coords(16, 3, 55);
+        let mut writer = EnsembleSampler::new(16, 3, normal_log_prob_struct_blob)
+            .expect("writer")
+            .with_backend(TempHDFBackend::new())
+            .expect("hdf backend")
+            .with_seed(321);
+        writer
+            .run_mcmc(coords, 12, SampleOptions::default())
+            .expect("write run");
+
+        let mut reader = HDFBackend::<H5Blob<SampleBlob>>::new(writer.backend().filename())
+            .with_name(writer.backend().name())
+            .with_read_only(true);
+        assert!(reader.is_read_only());
+        assert!(reader.initialized());
+
+        let last = writer.get_last_sample().expect("writer last");
+        assert!(matches!(reader.reset(16, 3), Err(Error::ReadOnlyBackend)));
+        assert!(matches!(reader.grow(4, true), Err(Error::ReadOnlyBackend)));
+        assert!(matches!(
+            reader.save_step(&last, &[true; 16]),
+            Err(Error::ReadOnlyBackend)
+        ));
+
+        let q = ChainQuery::default();
+        assert_eq!(writer.backend().random_state(), reader.random_state());
+        assert_eq!(
+            writer.backend().accepted().expect("w acc"),
+            reader.accepted().expect("r acc")
+        );
+        assert_eq!(
+            writer.get_chain(q).expect("w chain"),
+            reader.get_chain(q).expect("r chain")
+        );
+        assert_eq!(
+            writer.get_log_prob(q).expect("w lp"),
+            reader.get_log_prob(q).expect("r lp")
+        );
+        assert_eq!(
+            writer.get_blobs(q).expect("w blobs"),
+            reader.get_blobs(q).expect("r blobs")
+        );
+        assert_eq!(last, reader.get_last_sample().expect("r last"));
+    }
+
+    #[test]
+    fn restart_from_reopened_hdf_matches_memory_backend() {
+        let coords = make_coords(16, 3, 88);
+
+        let mut mem_sampler = EnsembleSampler::new(16, 3, normal_log_prob_struct_blob)
+            .expect("mem sampler")
+            .with_seed(777);
+        mem_sampler
+            .run_mcmc(coords.clone(), 12, SampleOptions::default())
+            .expect("mem phase 1");
+        let mem_backend = mem_sampler.backend().clone();
+        let mut mem_resumed = EnsembleSampler::new(16, 3, normal_log_prob_struct_blob)
+            .expect("mem resumed")
+            .with_backend(mem_backend)
+            .expect("mem backend");
+        mem_resumed
+            .resume_mcmc(12, SampleOptions::default())
+            .expect("mem phase 2");
+
+        let mut hdf_sampler = EnsembleSampler::new(16, 3, normal_log_prob_struct_blob)
+            .expect("hdf sampler")
+            .with_backend(TempHDFBackend::new())
+            .expect("hdf backend")
+            .with_seed(777);
+        hdf_sampler
+            .run_mcmc(coords, 12, SampleOptions::default())
+            .expect("hdf phase 1");
+
+        let path = hdf_sampler.backend().filename().to_path_buf();
+        let reopened = HDFBackend::<H5Blob<SampleBlob>>::new(&path);
+        let mut hdf_resumed = EnsembleSampler::new(16, 3, normal_log_prob_struct_blob)
+            .expect("hdf resumed")
+            .with_backend(reopened)
+            .expect("reopened backend");
+        hdf_resumed
+            .resume_mcmc(12, SampleOptions::default())
+            .expect("hdf phase 2");
+
+        let q = ChainQuery::default();
+        assert_eq!(mem_resumed.iteration(), 24);
+        assert_eq!(hdf_resumed.iteration(), 24);
+        assert_eq!(
+            mem_resumed.get_chain(q).expect("mem chain"),
+            hdf_resumed.get_chain(q).expect("hdf chain")
+        );
+        assert_eq!(
+            mem_resumed.get_log_prob(q).expect("mem lp"),
+            hdf_resumed.get_log_prob(q).expect("hdf lp")
+        );
+        assert_eq!(
+            mem_resumed.get_blobs(q).expect("mem blobs"),
+            hdf_resumed.get_blobs(q).expect("hdf blobs")
+        );
+        assert_eq!(
+            mem_resumed.get_last_sample().expect("mem last"),
+            hdf_resumed.get_last_sample().expect("hdf last")
+        );
+        assert_eq!(
+            mem_resumed.acceptance_fraction().expect("mem acc"),
+            hdf_resumed.acceptance_fraction().expect("hdf acc")
+        );
+        assert_eq!(mem_resumed.random_state(), hdf_resumed.random_state());
+    }
+
+    #[test]
+    fn multi_group_hdf_isolates_reset_and_data() {
+        let coords = make_coords(12, 3, 19);
+
+        let mut s1 = EnsembleSampler::new(12, 3, normal_log_prob)
+            .expect("s1")
+            .with_backend(TempHDFBackend::new())
+            .expect("b1")
+            .with_seed(10);
+        s1.run_mcmc(coords.clone(), 8, SampleOptions::default())
+            .expect("run 1");
+
+        let path = s1.backend().filename().to_path_buf();
+        let backend2 = HDFBackend::new(&path).with_name("mcmc2");
+        let mut s2 = EnsembleSampler::new(12, 3, normal_log_prob)
+            .expect("s2")
+            .with_backend(backend2)
+            .expect("b2")
+            .with_seed(20);
+        s2.run_mcmc(coords, 8, SampleOptions::default())
+            .expect("run 2");
+
+        let chain2 = s2.get_chain(ChainQuery::default()).expect("chain2");
+        let mut groups = File::open(&path)
+            .expect("open hdf5")
+            .member_names()
+            .expect("member names");
+        groups.sort();
+        assert_eq!(groups, vec!["mcmc".to_owned(), "mcmc2".to_owned()]);
+
+        s1.reset().expect("reset s1");
+        assert!(matches!(
+            s1.get_chain(ChainQuery::default()),
+            Err(Error::EmptyBackend)
+        ));
+        assert_eq!(
+            s2.get_chain(ChainQuery::default()).expect("chain2 intact"),
+            chain2
+        );
+    }
+
+    #[test]
+    fn gzip_compression_round_trips_chain_log_prob_and_blobs() {
+        let coords = make_coords(16, 3, 64);
+
+        let mut mem_sampler = EnsembleSampler::new(16, 3, normal_log_prob_f64_blob)
+            .expect("mem sampler")
+            .with_seed(404);
+        mem_sampler
+            .run_mcmc(coords.clone(), 15, SampleOptions::default())
+            .expect("mem run");
+
+        let mut hdf_sampler = EnsembleSampler::new(16, 3, normal_log_prob_f64_blob)
+            .expect("hdf sampler")
+            .with_backend(TempHDFBackend::new().with_gzip(4))
+            .expect("hdf gzip")
+            .with_seed(404);
+        hdf_sampler
+            .run_mcmc(coords, 15, SampleOptions::default())
+            .expect("hdf run");
+
+        let reader = HDFBackend::<f64>::new(hdf_sampler.backend().filename()).with_read_only(true);
+        let q = ChainQuery::default();
+        assert_eq!(
+            mem_sampler.get_chain(q).expect("mem chain"),
+            reader.get_chain(q).expect("hdf chain")
+        );
+        assert_eq!(
+            mem_sampler.get_log_prob(q).expect("mem lp"),
+            reader.get_log_prob(q).expect("hdf lp")
+        );
+        assert_eq!(
+            mem_sampler.get_blobs(q).expect("mem blobs"),
+            reader.get_blobs(q).expect("hdf blobs")
+        );
+        assert_eq!(
+            mem_sampler.backend().accepted().expect("mem acc"),
+            reader.accepted().expect("hdf acc")
+        );
+    }
+}
