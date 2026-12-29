@@ -9,6 +9,7 @@ pub mod model;
 pub mod moves;
 pub mod rng;
 pub mod state;
+pub mod tempering;
 
 pub use crate::autocorr::AutocorrOptions;
 pub use crate::backends::Backend;
@@ -36,3 +37,4 @@ pub use crate::moves::{Move, MoveContext, RedBlueMove};
 pub use crate::rng::RngState;
 pub use crate::rng::SamplerRng;
 pub use crate::state::State;
+pub use crate::tempering::make_ladder;
