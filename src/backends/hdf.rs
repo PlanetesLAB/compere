@@ -1,8 +1,16 @@
 //! Persistent HDF5-backed chain storage.
 
+use std::env;
+use std::fs;
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::str::FromStr;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use hdf5_metno::H5Type;
 use hdf5_metno::types::VarLenUnicode;
@@ -742,5 +750,139 @@ impl<B: HdfBlob> Backend<B> for HDFBackend<B> {
             blobs,
             random_state,
         })
+    }
+}
+
+static TEMP_HDF_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Temporary [`HDFBackend`] backed by a unique file in the OS temporary
+/// directory that is deleted automatically when dropped.
+#[derive(Debug)]
+pub struct TempHDFBackend<B = ()> {
+    inner: HDFBackend<B>,
+}
+
+impl<B> Default for TempHDFBackend<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B> TempHDFBackend<B> {
+    /// Creates a temporary HDF5 backend pointing at a unique path inside
+    /// [`std::env::temp_dir`].
+    #[must_use]
+    pub fn new() -> Self {
+        let seq = TEMP_HDF_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = env::temp_dir().join(format!("compere-temp-{pid}-{nanos}-{seq}.h5"));
+        Self {
+            inner: HDFBackend::new(path),
+        }
+    }
+
+    /// Selects the HDF5 group name inside the temporary file (default
+    /// `"mcmc"`).
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.inner.name = name.into();
+        self
+    }
+
+    /// Enables gzip (`deflate`) compression at `level` (`0..=9`) for newly
+    /// created datasets.
+    #[must_use]
+    pub const fn with_gzip(mut self, level: u8) -> Self {
+        self.inner.gzip = Some(level);
+        self
+    }
+
+    /// Returns a reference to the underlying [`HDFBackend`].
+    #[must_use]
+    pub const fn inner(&self) -> &HDFBackend<B> {
+        &self.inner
+    }
+}
+
+impl<B> Deref for TempHDFBackend<B> {
+    type Target = HDFBackend<B>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<B> Drop for TempHDFBackend<B> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.inner.filename());
+    }
+}
+
+impl<B: HdfBlob> Backend<B> for TempHDFBackend<B> {
+    fn initialized(&self) -> bool {
+        self.inner.initialized()
+    }
+
+    fn shape(&self) -> Option<(usize, usize)> {
+        self.inner.shape()
+    }
+
+    fn iteration(&self) -> usize {
+        self.inner.iteration()
+    }
+
+    fn has_blobs(&self) -> bool {
+        self.inner.has_blobs()
+    }
+
+    fn accepted(&self) -> Result<Vector<u64>> {
+        self.inner.accepted()
+    }
+
+    fn random_state(&self) -> Option<RngState> {
+        self.inner.random_state()
+    }
+
+    fn reset(&mut self, nwalkers: usize, ndim: usize) -> Result<()> {
+        self.inner.reset(nwalkers, ndim)
+    }
+
+    fn grow(&mut self, ngrow: usize, has_blobs: bool) -> Result<()> {
+        self.inner.grow(ngrow, has_blobs)
+    }
+
+    fn save_step(&mut self, state: &State<B>, accepted: &[bool]) -> Result<()> {
+        self.inner.save_step(state, accepted)
+    }
+
+    fn get_chain(&self, query: ChainQuery) -> Result<RTensor> {
+        self.inner.get_chain(query)
+    }
+
+    fn get_chain_flat(&self, query: ChainQuery) -> Result<RMatrix> {
+        self.inner.get_chain_flat(query)
+    }
+
+    fn get_log_prob(&self, query: ChainQuery) -> Result<RMatrix> {
+        self.inner.get_log_prob(query)
+    }
+
+    fn get_log_prob_flat(&self, query: ChainQuery) -> Result<RVector> {
+        self.inner.get_log_prob_flat(query)
+    }
+
+    fn get_blobs(&self, query: ChainQuery) -> Result<Option<Matrix<B>>> {
+        self.inner.get_blobs(query)
+    }
+
+    fn get_blobs_flat(&self, query: ChainQuery) -> Result<Option<Vec<B>>> {
+        self.inner.get_blobs_flat(query)
+    }
+
+    fn get_last_sample(&self) -> Result<State<B>> {
+        self.inner.get_last_sample()
     }
 }

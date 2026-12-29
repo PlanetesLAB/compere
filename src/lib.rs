@@ -15,7 +15,7 @@ pub use crate::backends::Backend;
 #[cfg(feature = "hdf5")]
 pub use crate::backends::hdf::HdfBlob;
 #[cfg(feature = "hdf5")]
-pub use crate::backends::hdf::{H5Blob, HDFBackend};
+pub use crate::backends::hdf::{H5Blob, HDFBackend, TempHDFBackend};
 pub use crate::backends::{ChainQuery, MemoryBackend};
 pub use crate::ensemble::ProgressCallback;
 pub use crate::ensemble::walkers_independent;
