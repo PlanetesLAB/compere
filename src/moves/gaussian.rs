@@ -1,12 +1,12 @@
 //! Gaussian Metropolis-Hastings proposal move.
 
+use planetes_ext::linalg::DenseMatrix;
 use planetes_ext::types::{RMatView, RMatrix, RVector};
 use rand::RngExt;
 use rand_distr::StandardNormal;
 
 use crate::error::Error;
 use crate::error::Result;
-use crate::linalg;
 use crate::rng::SamplerRng;
 
 use super::Move;
@@ -120,7 +120,7 @@ impl GaussianMove {
                         "full covariance matrix must contain only finite entries".to_owned(),
                     ));
                 }
-                let (evals, evecs) = linalg::symmetric_eigen(mat.view());
+                let (evals, evecs) = mat.symmetric_eigen();
                 let sqrt_evals = evals.mapv(|e| e.max(0.0).sqrt());
                 (ProposalScale::Full { sqrt_evals, evecs }, Some(nrows))
             }

@@ -4,7 +4,6 @@ pub mod autocorr;
 pub mod backends;
 pub mod ensemble;
 pub mod error;
-pub(crate) mod linalg;
 pub mod model;
 pub mod moves;
 pub mod rng;

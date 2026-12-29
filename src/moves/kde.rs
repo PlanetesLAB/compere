@@ -2,13 +2,13 @@
 
 use std::f64::consts::TAU;
 
+use planetes_ext::linalg::DenseMatrix;
 use planetes_ext::types::{RMatView, RMatrix, RVector};
 use rand::RngExt;
 use rand_distr::StandardNormal;
 
 use crate::error::Error;
 use crate::error::Result;
-use crate::linalg;
 use crate::rng::SamplerRng;
 
 use super::RedBlueConfig;
@@ -87,11 +87,11 @@ impl GaussianKde {
         }
 
         let bandwidth = bw_method.factor(n_samples, ndim)?;
-        let mut cov = linalg::sample_cov(dataset);
+        let mut cov = dataset.sample_cov();
         let h2 = bandwidth * bandwidth;
         cov *= h2;
 
-        let cholesky_cov = linalg::cholesky(cov.view())?;
+        let cholesky_cov = cov.cholesky().ok_or(Error::NotPositiveDefinite)?;
         let mut log_det_half = 0.0f64;
         for d in 0..ndim {
             log_det_half += cholesky_cov[(d, d)].ln();
@@ -101,7 +101,7 @@ impl GaussianKde {
 
         let mut whitened_dataset = RMatrix::zeros((n_samples, ndim));
         for i in 0..n_samples {
-            let w = linalg::solve_lower_triangular(cholesky_cov.view(), dataset.row(i));
+            let w = cholesky_cov.solve_lower_triangular(&dataset.row(i));
             for d in 0..ndim {
                 whitened_dataset[(i, d)] = w[d];
             }
@@ -157,7 +157,7 @@ impl GaussianKde {
         let mut exponents = vec![0.0f64; n_samples];
 
         for p in 0..n_points {
-            let wp = linalg::solve_lower_triangular(self.cholesky_cov.view(), points.row(p));
+            let wp = self.cholesky_cov.solve_lower_triangular(&points.row(p));
             let mut max_exp = f64::NEG_INFINITY;
             for (j, slot) in exponents.iter_mut().enumerate() {
                 let mut dist_sq = 0.0f64;

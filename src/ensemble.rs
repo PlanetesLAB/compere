@@ -1,5 +1,6 @@
 //! Affine-invariant ensemble MCMC sampler and initial-state diagnostics.
 
+use planetes_ext::linalg::DenseMatrix;
 use planetes_ext::types::{Matrix, RMatView, RMatrix, RTensor, RVecView, RVector};
 
 use crate::autocorr::AutocorrOptions;
@@ -7,7 +8,6 @@ use crate::backends::Backend;
 use crate::backends::{ChainQuery, MemoryBackend};
 use crate::error::Error;
 use crate::error::Result;
-use crate::linalg;
 use crate::model::Serial;
 use crate::model::{Executor, LogProb};
 use crate::moves::MoveContext;
@@ -73,7 +73,7 @@ pub fn walkers_independent(coords: RMatView<'_>) -> bool {
         }
     }
 
-    linalg::condition_number_2(centered.view()) <= 1e8
+    centered.condition_number_2() <= 1e8
 }
 
 /// Options controlling [`EnsembleSampler::sample`], [`EnsembleSampler::run_mcmc`],

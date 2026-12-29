@@ -326,8 +326,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "planetes-ext"
-version = "1.15.2"
-source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.15.2#398501e64b7957798b6734df1cd026d676fe48f2"
+version = "1.16.0"
+source = "git+https://github.com/PlanetesLAB/planetes-ext.git?tag=v1.16.0#00dab4422f28ec30d14d6727404104a68bade4a8"
 dependencies = [
  "codata",
  "ndarray",

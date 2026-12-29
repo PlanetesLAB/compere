@@ -1,12 +1,12 @@
 //! Affine-invariant walk move (Goodman & Weare 2010; Foreman-Mackey et al. 2013).
 
+use planetes_ext::linalg::DenseMatrix;
 use planetes_ext::types::{RMatView, RMatrix, RVector};
 use rand::RngExt;
 use rand_distr::StandardNormal;
 
 use crate::error::Error;
 use crate::error::Result;
-use crate::linalg;
 use crate::rng::SamplerRng;
 
 use super::RedBlueConfig;
@@ -87,8 +87,8 @@ impl RedBlueMove for WalkMove {
                 }
             }
 
-            let cov = linalg::sample_cov(sub.view());
-            let (evals, evecs) = linalg::symmetric_eigen(cov.view());
+            let cov = sub.sample_cov();
+            let (evals, evecs) = cov.symmetric_eigen();
 
             for k in 0..ndim {
                 let eps: f64 = rng.sample(StandardNormal);

@@ -1105,6 +1105,7 @@ fn slice_scalar_grid(
 mod tests {
     use std::f64::consts::PI;
 
+    use planetes_ext::linalg::DenseMatrix;
     use planetes_ext::types::{RMatrix, RTensor, RVector};
     use rand::RngExt;
     use rand::SeedableRng;
@@ -1115,7 +1116,6 @@ mod tests {
     use crate::backends::ChainQuery;
     use crate::ensemble::SampleOptions;
     use crate::error::Error;
-    use crate::linalg::sample_cov;
     #[cfg(feature = "rayon")]
     use crate::model::RayonPool;
     use crate::rng::SamplerRng;
@@ -1543,7 +1543,7 @@ mod tests {
             .get_cold_chain_flat(ChainQuery::default().with_discard(100))
             .expect("flat cold chain");
         let emp_mean = flat.mean_axis(ndarray::Axis(0)).unwrap();
-        let emp_cov = sample_cov(flat.view());
+        let emp_cov = flat.sample_cov();
         for d in 0..ndim {
             assert!(emp_mean[d].abs() < 0.15, "dim {d} mean: {}", emp_mean[d]);
             for d2 in 0..ndim {
