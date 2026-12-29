@@ -1,9 +1,12 @@
 [package]
 name = "compere"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
+description = "Affine-invariant ensemble MCMC sampling in Rust."
+repository = "https://github.com/PlanetesLAB/compere"
+documentation = "https://docs.planeteslab.org/compere/"
 
 [features]
 default = ["rayon"]

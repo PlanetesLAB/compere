@@ -54,7 +54,7 @@ checksum = "7d8e9131dbfabf50ec8d168c4a9c64c5d65fb5b9fccd4008add89e36a4ec1fd7"
 
 [[package]]
 name = "compere"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hdf5-metno",
  "ndarray",
