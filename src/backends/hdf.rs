@@ -399,17 +399,32 @@ fn write_str_attr(group: &Group, attr_name: &str, value: &str) -> Result<()> {
 }
 
 fn write_rng_state_attrs(group: &Group, state: RngState) -> Result<()> {
-    write_str_attr(group, "random_state_0", RNG_KIND)?;
     let words = state.as_words();
-    if let Ok(attr) = group.attr("random_state_1") {
-        attr.write_raw(&words)?;
-    } else {
-        group
-            .new_attr::<u64>()
-            .shape(4)
-            .create("random_state_1")?
-            .write_raw(&words)?;
+
+    let compatible_existing = group
+        .attr("random_state_0")
+        .ok()
+        .and_then(|a| a.read_scalar::<VarLenUnicode>().ok())
+        .is_some_and(|kind| kind.as_str() == RNG_KIND)
+        && group.attr("random_state_1").is_ok_and(|a| a.shape() == [4]);
+
+    if compatible_existing {
+        group.attr("random_state_1")?.write_raw(&words)?;
+        return Ok(());
     }
+
+    for name in group.attr_names()? {
+        if name.starts_with("random_state_") {
+            group.delete_attr(&name)?;
+        }
+    }
+
+    write_str_attr(group, "random_state_0", RNG_KIND)?;
+    group
+        .new_attr::<u64>()
+        .shape(4)
+        .create("random_state_1")?
+        .write_raw(&words)?;
     Ok(())
 }
 
@@ -1375,6 +1390,74 @@ mod tests {
         assert_eq!(
             mem_sampler.backend().accepted().expect("mem acc"),
             reader.accepted().expect("hdf acc")
+        );
+    }
+
+    #[test]
+    fn resume_overwrites_foreign_random_state_attributes() {
+        let coords = make_coords(12, 3, 91);
+        let mut s1 = EnsembleSampler::new(12, 3, normal_log_prob)
+            .expect("s1")
+            .with_backend(TempHDFBackend::new())
+            .expect("temp hdf")
+            .with_seed(1);
+        s1.run_mcmc(coords, 5, SampleOptions::default())
+            .expect("initial run");
+        let path = s1.backend().filename().to_path_buf();
+
+        // Simulate a foreign RNG layout (e.g. a 624-element MT19937 state plus
+        // trailing random_state_2 attribute) in the HDF5 group.
+        {
+            let file = File::append(&path).expect("open rw");
+            let group = file.group("mcmc").expect("group");
+            for name in group.attr_names().expect("attr names") {
+                if name.starts_with("random_state_") {
+                    group.delete_attr(&name).expect("delete attr");
+                }
+            }
+            super::write_str_attr(&group, "random_state_0", "MT19937").expect("write kind");
+            let foreign = vec![7_u32; 624];
+            group
+                .new_attr::<u32>()
+                .shape(624)
+                .create("random_state_1")
+                .expect("create foreign state")
+                .write_raw(&foreign)
+                .expect("write foreign state");
+            group
+                .new_attr::<i64>()
+                .create("random_state_2")
+                .expect("create trailing attr")
+                .write_scalar(&624_i64)
+                .expect("write trailing attr");
+        }
+
+        let reopened = HDFBackend::<()>::new(&path);
+        assert_eq!(reopened.random_state(), None);
+
+        let mut resumed = EnsembleSampler::new(12, 3, normal_log_prob)
+            .expect("resumed")
+            .with_backend(reopened)
+            .expect("attach reopened")
+            .with_seed(2);
+        resumed
+            .resume_mcmc(4, SampleOptions::default())
+            .expect("resume over foreign rng state");
+        assert_eq!(resumed.iteration(), 9);
+        assert!(resumed.backend().random_state().is_some());
+
+        let file = File::open(&path).expect("open ro");
+        let group = file.group("mcmc").expect("group");
+        let mut rng_attrs: Vec<String> = group
+            .attr_names()
+            .expect("attr names")
+            .into_iter()
+            .filter(|n| n.starts_with("random_state_"))
+            .collect();
+        rng_attrs.sort();
+        assert_eq!(
+            rng_attrs,
+            vec!["random_state_0".to_owned(), "random_state_1".to_owned()]
         );
     }
 }
